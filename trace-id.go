@@ -16,6 +16,9 @@ import (
 
 const defaultHeaderName = "X-Trace-Id"
 
+// defaultULIDEntropy is shared so ULIDs within one millisecond stay monotonic.
+var defaultULIDEntropy = newULIDEntropy()
+
 // Config the plugin configuration.
 type Config struct {
 	ValuePrefix   string   `json:"valuePrefix"`
@@ -110,7 +113,11 @@ func (t *TraceIDHeader) GenerateTraceID() (string, error) {
 		}
 		id = u.String()
 	case "L":
-		id = ulid.Make().String()
+		u, err := ulid.New(ulid.Now(), defaultULIDEntropy)
+		if err != nil {
+			return "", fmt.Errorf("generating ULID: %w", err)
+		}
+		id = u.String()
 	default:
 		return "", fmt.Errorf("unsupported uuid gen value %q", t.uuidGen)
 	}
@@ -207,10 +214,11 @@ func (t *TraceIDHeader) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 // Traefik runs plugins in Yaegi, and when this interpreted wrapper is handed to
 // Traefik's compiled reverse proxy, only the http.ResponseWriter methods are
 // reliably visible: the proxy's flushes (via Flush, FlushError or Unwrap) never
-// reach the real writer, so streaming responses such as Server-Sent Events sit
-// in the server's write buffer. To keep them streaming, the wrapper flushes the
-// underlying (compiled) writer itself for streaming responses, the same way
-// httputil.ReverseProxy does: right after the headers and after every write.
+// reach the real writer, so streaming responses such as Server-Sent Events, and
+// slowly produced bodies the proxy would flush every flushInterval, sit in the
+// server's write buffer. To keep them moving, the wrapper flushes the
+// underlying (compiled) writer itself after every write, and also right after
+// the headers for streaming responses, as httputil.ReverseProxy does.
 type traceResponseWriter struct {
 	http.ResponseWriter
 	headerName  string
@@ -246,7 +254,7 @@ func (w *traceResponseWriter) Write(p []byte) (int, error) {
 		w.WriteHeader(http.StatusOK)
 	}
 	n, err := w.ResponseWriter.Write(p)
-	if err == nil && w.streaming {
+	if err == nil && w.wroteHeader {
 		w.flushUnderlying()
 	}
 	return n, err

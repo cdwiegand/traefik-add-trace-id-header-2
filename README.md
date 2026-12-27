@@ -17,7 +17,7 @@ experimental:
  plugins:
   traceinjector:
    moduleName: github.com/cdwiegand/traefik-add-trace-id-header-2
-   version: v0.32.0
+   version: v0.36.0
 ```
 
 1. Define the middleware. Note that this plugin does not need any configuration, however, values must be passed in for it to be accepted within Traefik:
@@ -81,3 +81,23 @@ docker run --rm -it -p 8888:80 -v C:\devel\traefik-add-trace-id-header-2\:/srv/p
 ```
 
 and go to <http://localhost:8888/dashboard/> and inspect the browser's Network tab to see the X-Trace-Id header injected in the response.
+
+## Automated Tests
+
+Unit tests live in the plugin module and need nothing beyond Go:
+
+```bash
+go test -race ./...
+```
+
+The `integration` folder is a separate Go module, so the plugin itself keeps no dependencies. It runs the plugin compiled and interpreted by Yaegi (as Traefik loads it), behind a Traefik-like reverse proxy, over HTTP/1.1, HTTP/2 (TLS and h2c) and HTTP/3. It covers server-sent events, streamed and slowly produced bodies, large downloads and uploads, trailers, 103 Early Hints, WebSocket upgrades, client disconnects, aborted backends, concurrency and the plugin's settings:
+
+```bash
+cd integration && go test -race ./...
+```
+
+`TestTraefikEndToEnd` also starts a real Traefik process with this checkout as a local plugin and sends real requests through it to a live backend, under each Yaegi runtime the binary offers. It needs a Traefik binary, which `scripts/fetch-traefik.sh [version]` downloads into `integration/.bin/` after checking its published checksum; it is skipped otherwise. Set `TRAEFIK_BIN` to use another binary, and `TRACE_ID_PLUGIN_DIR` to test another checkout of the plugin.
+
+```bash
+cd integration && ./scripts/fetch-traefik.sh && go test -run TestTraefikEndToEnd -v ./...
+```
