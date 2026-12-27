@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"strings"
@@ -202,11 +203,20 @@ func (t *TraceIDHeader) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 // traceResponseWriter keeps the selected ID when downstream handlers modify
 // response headers, including before implicit writes and streaming flushes.
+//
+// Traefik runs plugins in Yaegi, and when this interpreted wrapper is handed to
+// Traefik's compiled reverse proxy, only the http.ResponseWriter methods are
+// reliably visible: the proxy's flushes (via Flush, FlushError or Unwrap) never
+// reach the real writer, so streaming responses such as Server-Sent Events sit
+// in the server's write buffer. To keep them streaming, the wrapper flushes the
+// underlying (compiled) writer itself for streaming responses, the same way
+// httputil.ReverseProxy does: right after the headers and after every write.
 type traceResponseWriter struct {
 	http.ResponseWriter
 	headerName  string
 	traceValue  string
 	wroteHeader bool
+	streaming   bool
 }
 
 func (w *traceResponseWriter) Header() http.Header {
@@ -216,19 +226,47 @@ func (w *traceResponseWriter) Header() http.Header {
 }
 
 func (w *traceResponseWriter) WriteHeader(status int) {
-	if !w.wroteHeader {
-		w.Header()
-		// Informational responses do not commit the final response headers.
-		w.wroteHeader = status == http.StatusSwitchingProtocols || status >= 200
+	if w.wroteHeader {
+		w.ResponseWriter.WriteHeader(status)
+		return
 	}
+	header := w.Header()
+	// Informational responses do not commit the final response headers.
+	w.wroteHeader = status == http.StatusSwitchingProtocols || status >= 200
+	// Upgrades are hijacked rather than streamed, so only final statuses count.
+	w.streaming = status >= 200 && isStreamingResponse(header)
 	w.ResponseWriter.WriteHeader(status)
+	if w.streaming {
+		w.flushUnderlying()
+	}
 }
 
 func (w *traceResponseWriter) Write(p []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
-	return w.ResponseWriter.Write(p)
+	n, err := w.ResponseWriter.Write(p)
+	if err == nil && w.streaming {
+		w.flushUnderlying()
+	}
+	return n, err
+}
+
+// isStreamingResponse matches the responses httputil.ReverseProxy flushes
+// immediately: Server-Sent Events and responses without a Content-Length.
+func isStreamingResponse(header http.Header) bool {
+	if header.Get("Content-Length") == "" {
+		return true
+	}
+	mediaType, _, _ := mime.ParseMediaType(header.Get("Content-Type"))
+	return mediaType == "text/event-stream"
+}
+
+// flushUnderlying flushes the wrapped writer directly, so streaming works even
+// when the caller's own flush cannot see through this wrapper. Writers that
+// cannot flush are left alone, as the reverse proxy does.
+func (w *traceResponseWriter) flushUnderlying() {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *traceResponseWriter) FlushError() error {

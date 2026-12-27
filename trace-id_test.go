@@ -1,13 +1,16 @@
 package traefik_add_trace_id_header_2
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cdwiegand/traefik-add-trace-id-header-2/uuid"
 )
@@ -421,6 +424,93 @@ func TestResponseTraceIDCommitPaths(t *testing.T) {
 				t.Fatalf("response IDs %q, want only %q", values, requestID)
 			}
 		})
+	}
+}
+
+// interpreterHidingWriter exposes only the http.ResponseWriter methods, like
+// the wrapper Yaegi hands to compiled code: Flush, FlushError and Unwrap on the
+// plugin's writer are invisible to the reverse proxy behind it.
+type interpreterHidingWriter struct {
+	http.ResponseWriter
+}
+
+// newStreamingTestServer serves the plugin in front of a real reverse proxy
+// that can only see the http.ResponseWriter methods of the plugin's writer.
+func newStreamingTestServer(t *testing.T, backend *httptest.Server) *httptest.Server {
+	t.Helper()
+	backendURL, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(backendURL)
+	next := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		proxy.ServeHTTP(interpreterHidingWriter{w}, req)
+	})
+	handler, err := New(context.Background(), next, CreateConfig(), "trace-id-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return httptest.NewServer(handler)
+}
+
+func TestResponseTraceIDStreamsServerSentEvents(t *testing.T) {
+	release := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: first\n\n")
+		_ = http.NewResponseController(w).Flush()
+		select { // Hold the stream open, as a long-lived SSE connection would.
+		case <-release:
+		case <-req.Context().Done():
+		}
+	}))
+	defer backend.Close()
+	server := newStreamingTestServer(t, backend)
+	defer server.Close()
+	defer close(release) // Runs first, so the servers can shut down.
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("no response headers while the stream is open: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get(defaultHeaderName) == "" {
+		t.Fatalf("response is missing %s", defaultHeaderName)
+	}
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	if err != nil {
+		t.Fatalf("first event did not arrive while the stream is open: %v", err)
+	}
+	if line != "data: first\n" {
+		t.Fatalf("first line %q, want %q", line, "data: first\n")
+	}
+}
+
+func TestResponseTraceIDKeepsFixedLengthResponses(t *testing.T) {
+	const body = "fixed length body"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.WriteString(w, body)
+	}))
+	defer backend.Close()
+	server := newStreamingTestServer(t, backend)
+	defer server.Close()
+
+	resp, err := server.Client().Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.ContentLength != int64(len(body)) || len(resp.TransferEncoding) != 0 {
+		t.Fatalf("content length %d, transfer encoding %q, want %d and none", resp.ContentLength, resp.TransferEncoding, len(body))
+	}
+	if resp.Header.Get(defaultHeaderName) == "" {
+		t.Fatalf("response is missing %s", defaultHeaderName)
 	}
 }
 
