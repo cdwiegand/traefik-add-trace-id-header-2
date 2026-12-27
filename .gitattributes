@@ -1,0 +1,2 @@
+# Keep every text file LF in the repository and in checkouts, as Go tooling expects.
+* text=auto eol=lf
