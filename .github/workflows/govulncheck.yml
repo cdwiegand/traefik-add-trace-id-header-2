@@ -1,0 +1,44 @@
+name: Vulnerability scan
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "23 9 * * 1" # Mondays, 09:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  govulncheck:
+    name: govulncheck (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: plugin
+            directory: .
+          - module: integration
+            directory: integration
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          # Without this, an older patch release preinstalled on the runner
+          # could be used, reporting standard library issues already fixed.
+          check-latest: true
+          cache-dependency-path: integration/go.sum
+      # -test because the integration module contains only tests.
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest -test ./...
+        working-directory: ${{ matrix.directory }}

@@ -1,0 +1,90 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit:
+    name: Unit (Go ${{ matrix.go }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version go.mod supports, and the current release.
+        go: ["1.23", stable]
+    env:
+      # Fail instead of silently downloading a newer Go than the matrix asks for.
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false # the plugin has no dependencies
+      - run: go test -race ./...
+
+  integration:
+    name: Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: integration
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: integration/go.sum
+      # With TRAEFIK_BIN set, a missing binary fails TestTraefikEndToEnd
+      # instead of skipping it.
+      - name: Download Traefik
+        run: |
+          bin="$(bash scripts/fetch-traefik.sh)"
+          echo "TRAEFIK_BIN=$bin" >> "$GITHUB_ENV"
+      - run: go test -race ./...
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: integration/go.sum
+      - name: gofmt
+        run: |
+          diff="$(gofmt -d .)"
+          if [ -n "$diff" ]; then
+            echo "$diff"
+            exit 1
+          fi
+      - name: go vet (plugin)
+        run: go vet ./...
+      - name: go vet (integration)
+        run: go vet ./...
+        working-directory: integration
+      - name: go mod tidy (plugin)
+        run: go mod tidy -diff
+      - name: go mod tidy (integration)
+        run: go mod tidy -diff
+        working-directory: integration

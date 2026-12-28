@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The plugin module at the root has no dependencies.
+  - package-ecosystem: gomod
+    directory: /integration
+    schedule:
+      interval: weekly
+    groups:
+      integration:
+        patterns: ["*"]
